@@ -2,11 +2,10 @@ package consulo.nuget.xml.module.extension;
 
 import com.google.gson.Gson;
 import consulo.annotation.access.RequiredReadAction;
-import consulo.application.ApplicationManager;
+import consulo.application.ReadAction;
 import consulo.application.WriteAction;
 import consulo.application.progress.ProgressIndicator;
 import consulo.application.progress.Task;
-import consulo.application.util.function.Computable;
 import consulo.content.base.BinariesOrderRootType;
 import consulo.content.base.DocumentationOrderRootType;
 import consulo.content.library.Library;
@@ -22,7 +21,11 @@ import consulo.module.content.layer.ModifiableRootModel;
 import consulo.module.content.layer.orderEntry.LibraryOrderEntry;
 import consulo.module.content.layer.orderEntry.OrderEntry;
 import consulo.nuget.NuGetNotificationGroup;
-import consulo.nuget.api.*;
+import consulo.nuget.api.NuGetDependency;
+import consulo.nuget.api.NuGetPackageEntry;
+import consulo.nuget.api.NuGetPackageEntryParser;
+import consulo.nuget.api.NuGetTargetFrameworkInfo;
+import consulo.nuget.api.NuGetVersion;
 import consulo.nuget.api.v3.Index;
 import consulo.nuget.api.v3.PackageBaseAddressIndex;
 import consulo.nuget.util.NuPkgUtil;
@@ -43,9 +46,13 @@ import org.jdom.Element;
 import org.jdom.JDOMException;
 
 import java.io.File;
-import java.io.FilenameFilter;
 import java.io.IOException;
-import java.util.*;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -100,21 +107,13 @@ public abstract class NuGetBasedRepositoryWorker {
 
             PackageInfo that = (PackageInfo) o;
 
-            if (myId != null ? !myId.equals(that.myId) : that.myId != null) {
-                return false;
-            }
-            if (myVersion != null ? !myVersion.equals(that.myVersion) : that.myVersion != null) {
-                return false;
-            }
-
-            return true;
+            return Objects.equals(myId, that.myId)
+                && Objects.equals(myVersion, that.myVersion);
         }
 
         @Override
         public int hashCode() {
-            int result = myId != null ? myId.hashCode() : 0;
-            result = 31 * result + (myVersion != null ? myVersion.hashCode() : 0);
-            return result;
+            return 31 * Objects.hashCode(myId) + Objects.hashCode(myVersion);
         }
     }
 
@@ -163,7 +162,7 @@ public abstract class NuGetBasedRepositoryWorker {
             @Override
             public void run(@Nonnull ProgressIndicator indicator) {
                 try {
-                    final Map<String, PackageInfo> packageMap = new LinkedHashMap<String, PackageInfo>();
+                    final Map<String, PackageInfo> packageMap = new LinkedHashMap<>();
                     final Consumer<PackageInfo> packageInfoConsumer = packageInfo -> {
                         String key = packageInfo.getId() + getNameAndVersionSeparator() + packageInfo.getVersion();
                         if (!packageMap.containsKey(key)) {
@@ -171,7 +170,7 @@ public abstract class NuGetBasedRepositoryWorker {
                         }
                     };
 
-                    ApplicationManager.getApplication().runReadAction(() -> loadDefinedPackages(packageInfoConsumer));
+                    ReadAction.run(() -> loadDefinedPackages(packageInfoConsumer));
 
                     NuGetRepositoryManager repositoryManager = getRepositoryManager();
 
@@ -222,13 +221,18 @@ public abstract class NuGetBasedRepositoryWorker {
                                 DownloadUtil.downloadContentToFile(indicator, downloadUrl, downloadTarget);
 
                                 indicator.setText("NuGet: extracting: " + downloadTarget.getPath());
-                                NuPkgUtil.extract(downloadTarget, extractDir, new FilenameFilter() {
-                                    @Override
-                                    public boolean accept(File dir, String name) {
+                                NuPkgUtil.extract(
+                                    downloadTarget,
+                                    extractDir,
+                                    (dir, name) -> {
                                         File parentFile = dir.getParentFile();
-                                        return parentFile != null && parentFile.getName().equals("lib") && FileUtil.filesEqual(extractDir, parentFile.getParentFile());
-                                    }
-                                }, true);
+                                        return parentFile != null && parentFile.getName().equals("lib") && FileUtil.filesEqual(
+                                            extractDir,
+                                            parentFile.getParentFile()
+                                        );
+                                    },
+                                    true
+                                );
                             } catch (IOException e) {
                                 FileUtil.delete(downloadTarget);
 
@@ -255,8 +259,8 @@ public abstract class NuGetBasedRepositoryWorker {
                 }
             }
 
-            @RequiredUIAccess
             @Override
+            @RequiredUIAccess
             public void onSuccess() {
                 myProgress.set(false);
                 EditorNotifications.updateAll();
@@ -372,9 +376,10 @@ public abstract class NuGetBasedRepositoryWorker {
 
                     String packBase = index.getURL(Index.PackageBaseAddress);
 
-                    PackageBaseAddressIndex i = requestQueue.request(packBase + id.toLowerCase(Locale.ROOT) + "/index.json", request -> {
-                        return new Gson().fromJson(request.readString(indicator), PackageBaseAddressIndex.class);
-                    });
+                    PackageBaseAddressIndex i = requestQueue.request(
+                        packBase + id.toLowerCase(Locale.ROOT) + "/index.json",
+                        request -> new Gson().fromJson(request.readString(indicator), PackageBaseAddressIndex.class)
+                    );
 
                     return List.of(i.versions);
                 } catch (IOException e) {
@@ -390,12 +395,7 @@ public abstract class NuGetBasedRepositoryWorker {
     protected void addDependenciesToModule(Map<PackageInfo, VirtualFile> packages, ProgressIndicator indicator) {
         indicator.setText("NuGet: add dependencies to module");
 
-        final ModifiableRootModel modifiableRootModel = ApplicationManager.getApplication().runReadAction(new Computable<ModifiableRootModel>() {
-            @Override
-            public ModifiableRootModel compute() {
-                return ModuleRootManager.getInstance(myModule).getModifiableModel();
-            }
-        });
+        ModifiableRootModel modifiableRootModel = ReadAction.compute(() -> ModuleRootManager.getInstance(myModule).getModifiableModel());
 
         for (Map.Entry<PackageInfo, VirtualFile> entry : packages.entrySet()) {
             PackageInfo packageInfo = entry.getKey();
@@ -458,15 +458,14 @@ public abstract class NuGetBasedRepositoryWorker {
     protected void removeInvalidDependenciesFromModule(Map<String, PackageInfo> packages, ProgressIndicator indicator) {
         indicator.setText("NuGet: removing old dependencies from module");
 
-        final ModifiableRootModel modifiableModel = ApplicationManager.getApplication().runReadAction((Computable<ModifiableRootModel>) () -> ModuleRootManager.getInstance(myModule).getModifiableModel());
+        final ModifiableRootModel modifiableModel = ReadAction.compute(() -> ModuleRootManager.getInstance(myModule).getModifiableModel());
 
         OrderEntry[] orderEntries = modifiableModel.getOrderEntries();
         for (OrderEntry orderEntry : orderEntries) {
-            if (!(orderEntry instanceof LibraryOrderEntry)) {
+            if (!(orderEntry instanceof LibraryOrderEntry libraryOrderEntry)) {
                 continue;
             }
 
-            LibraryOrderEntry libraryOrderEntry = (LibraryOrderEntry) orderEntry;
             if (!libraryOrderEntry.isModuleLevel()) {
                 continue;
             }
